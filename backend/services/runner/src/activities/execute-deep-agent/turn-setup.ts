@@ -64,7 +64,7 @@ import { buildMiddlewareStack } from "../../middleware/index.js";
 import type { ApprovalGateConfig, PersonRefusal } from "../../middleware/approval-gate.js";
 import { WEB_FETCH_TOOL_NAME, createWebFetchTool, resolveGuardPosture } from "../../tools/index.js";
 import { executionFingerprintKey } from "../../shared/fingerprint-secret.js";
-import { getModelPricing, ensureLoaded as ensurePricingLoaded, type ModelPricing } from "../../shared/model-pricing.js";
+import { ensureLoaded as ensurePricingLoaded, turnPricing, type TurnPricing } from "../../shared/model-pricing.js";
 import { getDefaultModel, getRequestProfile } from "../../shared/model-registry.js";
 import { buildChatModel } from "../../shared/model-client.js";
 import { recordModelWindow, windowLogLines } from "../../shared/model-window.js";
@@ -103,10 +103,11 @@ import { RUN_STAMP_KEY, createRunStampMiddleware, stampedRunOf } from "./run-sta
 import { createTurnInputMiddleware } from "./turn-input-middleware.js";
 import { createImageRefMiddleware } from "./image-ref-middleware.js";
 import { InputBarriers } from "./input-barrier.js";
+import { ModelCalls } from "./model-calls.js";
 import { resumedMessages, threadIsEmpty } from "./resumed-history.js";
 import { buildEnhancedSystemPrompt, composeUserMessage, renderSkillsSection } from "./prompt-builder.js";
 import { readRootInstructions, renderRepositoryInstructions, workspaceRoots } from "./repository-instructions.js";
-import { buildShellEnv, shellRunValues } from "../../shared/shell-env.js";
+import { buildShellEnv, shellRunValues, withSessionId } from "../../shared/shell-env.js";
 import { transformAndCompileSubagents, type SavedSubagentGraph, type SubagentScopeBase } from "./subagent-transformer.js";
 import { pluginSubagentScope } from "../../shared/subagents.js";
 import { ENGINE_TOOL } from "./engine-tools.js";
@@ -194,7 +195,9 @@ export interface DeepAgentEngine {
   readonly langgraphConfig: Record<string, unknown>;
   /** The registry id the turn runs on (pricing and sub-agent inheritance key on it). */
   readonly modelName: string;
-  readonly pricing: ModelPricing;
+  readonly pricingOf: TurnPricing;
+  /** Which model each of the turn's calls ran on, a sub-agent's included. */
+  readonly modelCalls: ModelCalls;
   readonly gate: DeepAgentGateState;
   readonly hasStructuredOutput: boolean;
   /** The barriers the input middleware crosses before it takes a person's messages (`input-barrier.ts`). */
@@ -592,7 +595,11 @@ export async function buildEngine(
   // Each model's context window is recorded on it for the summarizer
   // (`shared/model-window.ts`: the library on the first-party id, then the
   // row's `contextWindowTokens`), and said once per model in the turn's log.
+  //
+  // Each model also records the calls it makes, so every call of the turn is
+  // priced at the rates of the model that made it (`model-calls.ts`).
   const windowLines = new Set<string>();
+  const modelCalls = new ModelCalls();
   const buildFor = async (name: string) => {
     const profile = await getRequestProfile(name, "stigmer");
     const built = await buildChatModel({
@@ -605,6 +612,7 @@ export async function buildEngine(
       maxTokens: profile?.maxOutputTokens,
       streaming: true,
       thinking: { mode: input.model.thinkingMode, profile: profile?.thinking },
+      callbacks: [modelCalls.recorderFor(name)],
     });
     const windowFacts = { provider: built.provider, apiModelId: built.apiModelId, catalogTokens: profile?.contextWindowTokens };
     recordModelWindow(built.model, windowFacts);
@@ -625,7 +633,7 @@ export async function buildEngine(
   sink.setupTiming.mark("build_model");
 
   await ensurePricingLoaded();
-  const pricing = getModelPricing(modelName);
+  const pricingOf = turnPricing(modelName);
   const isPlanMode = interactionMode === InteractionMode.PLAN;
   // Whether this turn may run commands: never in plan mode, and never in a
   // conversation without a computer (`shared/computer.ts`). The
@@ -633,7 +641,7 @@ export async function buildEngine(
   // any subagent.
   const runsCommands = !isPlanMode && hasComputer(input.session) && disk !== undefined;
   const shellEnv = runsCommands
-    ? buildShellEnv(shellRunValues(input.values))
+    ? buildShellEnv(shellRunValues(input.values, input.sessionId))
     : undefined;
   // Plan mode's filesystem permission rules, hoisted once: the parent graph
   // and every sub-agent graph carry this single value (the write-deny half
@@ -708,7 +716,7 @@ export async function buildEngine(
       subagent,
       mcpTools: toolsOf(tools.serverToolMap, subagent.servers),
       approvalGate: gateConfigFor(evaluator),
-      shellEnv: runsCommands ? buildShellEnv(subagent.values) : undefined,
+      shellEnv: runsCommands ? buildShellEnv(withSessionId(subagent.values, input.sessionId)) : undefined,
     });
   }
 
@@ -742,9 +750,9 @@ export async function buildEngine(
   // Platform content (skills, inputs, the approved plan) is mounted over the
   // workspace backend read-only at `.stigmer/` (`platform-route.ts`): the
   // virtual-rooted backend refuses to follow the workspace link out of the
-  // root. Mounted before the stack, whose truncation keeps a long tool
-  // result whole through it, in the session's offload directory
-  // (`middleware/tool-truncation.ts`).
+  // root. Mounted before the stack, which keeps a long tool result whole and
+  // the images tools return through it, in the session's offload directory
+  // (`middleware/tool-truncation.ts`, `middleware/tool-images.ts`).
   const fileBackend: AnyBackendProtocol = workspaceBackend !== undefined && disk !== undefined
     ? await mountPlatformRoute(workspaceBackend, {
         workspaceDir: primaryDir,
@@ -792,6 +800,7 @@ export async function buildEngine(
     // deepagents' own test on the backend it is handed, so the hidden
     // `execute` is refused exactly where deepagents hides it (`unbound-tool.ts`).
     runsCommands: isSandboxBackend(fileBackend),
+    toolNames: tools.mcpTools.map((tool) => tool.name),
     turnInput: { channel: sink.input, barriers: inputBarriers },
     loopDetection: { historySize: 20, consecutiveThreshold: 7, totalThreshold: 20 },
     executionBudget: { maxToolRounds: toolRoundLimit, warningPct: 80 },
@@ -799,11 +808,12 @@ export async function buildEngine(
     costAdvisory: maxCostUsd > 0
       ? {
           maxCostUsd,
-          pricing,
+          pricingOf,
           warningPct: 80,
         }
       : null,
     otelSpans: { mcpIndex: gate.mcpIndex },
+    emptyReply: { structuredOutput: input.structuredOutputSchema !== undefined },
     toolScope: { ...scopeBase, scope: toolScope, customToolNames: new Set(customTools.map((tool) => tool.name)) },
     customTools: { tools: customTools },
     approvalGate: approvalGateConfig === null ? null : { ...approvalGateConfig, customToolNames: new Set(customTools.map((tool) => tool.name)) },
@@ -903,6 +913,7 @@ export async function buildEngine(
       createImageRefMiddleware({
         sessionId,
         ...(storeInputs !== undefined && { readFile: readStoredFile.bind(undefined, storeInputs) }),
+        backend: fileBackend,
       }),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     ] as any,
@@ -946,7 +957,8 @@ export async function buildEngine(
     checkpointer,
     langgraphConfig,
     modelName,
-    pricing,
+    pricingOf,
+    modelCalls,
     gate,
     hasStructuredOutput: input.structuredOutputSchema !== undefined,
     inputBarriers,

@@ -34,6 +34,12 @@ and the Agent calls the `get_ledger` tool to read their ledger. The tool call
 appears in the Session with its name and result. The Agent then works from the
 customer's real numbers instead of guessing.
 
+A tool can return an image, such as a browser's screenshot of a page. On the
+Stigmer harness the model sees it as an image, and it goes on seeing the newest
+ones: up to 10 of them and 4 MB together, each up to 3 MB and 8,000 pixels a
+side. When an image isn't shown, the Agent reads why, and it can open an older
+one again.
+
 ## Built-in web fetch
 
 Not every capability needs an MCP server. An Agent on the Stigmer harness can
@@ -145,6 +151,8 @@ calling without a vault: `STIGMER_CALLER_IDENTITY_KIND`,
 `STIGMER_CALLER_IDENTITY_VALUE`, `STIGMER_SESSION_ID` and
 `STIGMER_SERVER_ADDRESS`. A server reads them in its headers
 ([Caller identity for MCP servers](/docs/guides/integrations/caller-identity-for-mcp-servers)).
+Commands in the Agent's shell and its hooks get `STIGMER_SESSION_ID` too, set to
+the Session the command belongs to.
 
 The plugin stays portable: the same plugin works for every person and team that
 uses it, and only the vault values change.
@@ -262,6 +270,18 @@ The Agent sees these tool descriptions in its context and decides which tools to
 call based on the user's request. You don't need to tell the Agent "when the
 customer asks for a variance report, call `get_ledger`" — the LLM figures that
 out from the tool's description.
+
+The Agent sees a tool under its full name, the one its tool lists use:
+`mcp__<server>__<tool>`, or `mcp__plugin_<plugin>_<server>__<tool>` for a
+plugin's server. If its instructions do name a tool, write the full name:
+`mcp__ledger__get_ledger`, not `get_ledger`. The full name is the only one a
+call works under. On the Stigmer harness, a name longer than 64 characters is
+shortened, so describe such a tool instead of naming it.
+
+How the tools reach the model depends on the [harness](/docs/harnesses). The
+Stigmer harness gives it the description and input schema of every tool from the
+start, however many there are. The Claude harness gives it the names first, and
+the model loads a tool's description and schema before it calls the tool.
 
 ## Sandbox isolation
 

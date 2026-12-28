@@ -1,7 +1,7 @@
 /**
  * Pins the agents of a Claude turn (`agents.ts`): who the sub-agents are,
- * what each may reach, what the engine is handed, and the definitions it
- * runs them from.
+ * what each may reach, what the engine is handed, the definitions it runs
+ * them from, and which of them are priced at a model of their own.
  *
  * Why it matters: the engine has one pool for the session (measured on SDK
  * 0.3.310), so the engine is handed the union and the gate holds each agent
@@ -21,12 +21,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ComputerTurnInput, ComputerWorkspace, TurnInput, TurnSubagent } from "../../../harness/types.js";
 import type { PluginSubagent } from "../../../shared/blueprint-resolver.js";
 import type { ResolvedMcpServer } from "../../../shared/mcp-resolver.js";
+import { ensureLoaded as ensurePricingLoaded, turnPricing } from "../../../shared/model-pricing.js";
 import { NO_RUN_VALUES } from "../../../shared/run-values.js";
 import { buildShellEnv } from "../../../shared/shell-env.js";
 import { ToolListResolutionError, ToolScope } from "../../../shared/tool-lists.js";
 import { stubRegistryFetch } from "../../../__test-utils__/model-registry-fixture.js";
 import { turnInputFixture } from "../../../__test-utils__/turn-input-fixture.js";
-import { agentDefinitionsOf, bridgeServersOf, checkAgentToolLists, subagentSpecsOf, turnAgentsOf, type SubagentSpec } from "../agents.js";
+import { agentDefinitionsOf, bridgeServersOf, checkAgentToolLists, subagentModelsOf, subagentSpecsOf, turnAgentsOf, type SubagentSpec } from "../agents.js";
 import { SkillNameClash } from "../skill-plugins.js";
 
 const WORKSPACE = "/work/repo";
@@ -46,7 +47,7 @@ function saved(overrides: Partial<TurnSubagent> = {}): TurnSubagent {
     servers: [server("ci")],
     skills: [{ name: "ci-checklist", description: "CI checks.", path: ".stigmer/skills/ci-checklist/SKILL.md" }],
     hooks: [],
-    values: { RUNNER_ONLY: "1" },
+    values: { RUNNER_ONLY: "1", STIGMER_SESSION_ID: "ses_spoofed" },
     bringsOwn: { plugins: false, hooks: false, lists: false, mcpServers: true },
     ...overrides,
   };
@@ -56,7 +57,7 @@ const PLUGIN_AGENT: PluginSubagent = { name: "acme:helper", description: "", ins
 
 /** A turn: the main agent with the docs server, the platform's channel server and a skill, one saved and one plugin sub-agent. */
 function input(overrides: { toolScope?: ToolScope; subagents?: TurnSubagent[]; pluginAgents?: PluginSubagent[]; planMode?: boolean } = {}): ComputerTurnInput {
-  const base = turnInputFixture({ workspaceDir: WORKSPACE, values: { ...NO_RUN_VALUES, agent: { MAIN_ONLY: "1" } } });
+  const base = turnInputFixture({ workspaceDir: WORKSPACE, values: { ...NO_RUN_VALUES, agent: { MAIN_ONLY: "1", STIGMER_SESSION_ID: "ses_spoofed" } } });
   return {
     ...base,
     mcp: { ...base.mcp, servers: [server("docs"), server("chan")], platformServerSlugs: new Set(["chan"]), toolScope: overrides.toolScope ?? ToolScope.unrestricted() },
@@ -90,11 +91,11 @@ describe("subagentSpecsOf", () => {
     const [helper, runner] = specs as [SubagentSpec, SubagentSpec];
     expect(helper.description, "the Stigmer harness's fallback for an empty description").toBe("Sub-agent: acme:helper");
     expect(helper.servers.map((s) => s.slug), "a plugin agent has the main agent's servers").toEqual(["docs", "chan"]);
-    expect(helper.shellValues).toEqual({ MAIN_ONLY: "1" });
+    expect(helper.shellValues).toEqual({ MAIN_ONLY: "1", STIGMER_SESSION_ID: "ses_fixture_0001" });
     expect(helper.scope.allowsClaudeTool("Write"), "its plugin's lists narrow the main agent's").toBe(false);
     expect(helper.scope.allowsClaudeTool("Agent")).toBe(false);
     expect(runner.servers.map((s) => s.slug), "a saved sub-agent has its own servers alone").toEqual(["ci"]);
-    expect(runner.shellValues).toEqual({ RUNNER_ONLY: "1" });
+    expect(runner.shellValues).toEqual({ RUNNER_ONLY: "1", STIGMER_SESSION_ID: "ses_fixture_0001" });
     expect(runner.model).toBeUndefined();
   });
 
@@ -127,8 +128,8 @@ describe("turnAgentsOf", () => {
     const base = input({ subagents: [], pluginAgents: [] });
     const caseTurn: ComputerTurnInput = { ...base, values: { ...base.values, agent: { ...base.values.agent, EVAL_LEVEL: "2" } } };
     const agents = turnAgentsOf(caseTurn, [], BRIDGE, { planMode: false, structuredOutput: false });
-    const printed = execFileSync("bash", ["-c", 'printf "%s|%s" "$EVAL_LEVEL" "$MAIN_ONLY"'], { env: buildShellEnv(agents.root.shellValues), encoding: "utf8" });
-    expect(printed).toBe("2|1");
+    const printed = execFileSync("bash", ["-c", 'printf "%s|%s|%s" "$EVAL_LEVEL" "$MAIN_ONLY" "$STIGMER_SESSION_ID"'], { env: buildShellEnv(agents.root.shellValues), encoding: "utf8" });
+    expect(printed).toBe("2|1|ses_fixture_0001");
   });
 
   it("gives the main agent its own tools, skills and helpers, and each sub-agent its own", async () => {
@@ -146,7 +147,7 @@ describe("turnAgentsOf", () => {
     expect(runner.reach.tools.has("mcp__chan__send"), "a saved sub-agent never gets the platform's servers").toBe(false);
     expect([...runner.reach.skills]).toEqual(["agent:ci-checklist"]);
     expect(runner.reach.agentTypes.size).toBe(0);
-    expect(runner.shellValues).toEqual({ RUNNER_ONLY: "1" });
+    expect(runner.shellValues).toEqual({ RUNNER_ONLY: "1", STIGMER_SESSION_ID: "ses_fixture_0001" });
 
     const helper = agents.subagents.get("acme:helper")!;
     expect(helper.reach.tools.has("Write")).toBe(false);
@@ -223,6 +224,21 @@ describe("agentDefinitionsOf", () => {
     const turn = input({ subagents: [saved({ model: "claude-sonnet-4.6" })], pluginAgents: [] });
     const agents = turnAgentsOf(turn, await subagentSpecsOf(turn), BRIDGE, { planMode: false, structuredOutput: false });
     expect((await agentDefinitionsOf(agents, () => "p"))["test-runner"]!.model).toBe("claude-sonnet-4-6");
+  });
+});
+
+describe("subagentModelsOf", () => {
+  it("gives the rates of each sub-agent on another model, by the id the engine is asked for it by, and leaves out one on the turn's", async () => {
+    const turn = input({
+      pluginAgents: [PLUGIN_AGENT],
+      subagents: [saved({ name: "same", model: "claude-sonnet-4.6" }), saved({ name: "other", model: "claude-haiku-4.5" })],
+    });
+    const agents = turnAgentsOf(turn, await subagentSpecsOf(turn), BRIDGE, { planMode: false, structuredOutput: false });
+    const definitions = await agentDefinitionsOf(agents, () => "p");
+    expect(definitions["acme:helper"]!.model, "one names no model").toBe("inherit");
+    await ensurePricingLoaded();
+    const models = subagentModelsOf(agents, definitions, "claude-sonnet-4-6", turnPricing("claude-sonnet-4.6"));
+    expect([...models].map(([type, { apiId, pricing }]) => [type, apiId, pricing.inputPricePerMillion])).toEqual([["other", "claude-haiku-4.5", 1]]);
   });
 });
 

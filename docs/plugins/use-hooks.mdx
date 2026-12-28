@@ -231,8 +231,14 @@ A script in the workspace is a convenience, not a boundary: the Agent can edit
 its workspace, the script included. A plugin's own hooks run from its installed
 files, which Stigmer restores before every hook run, so a policy that must hold
 against the Agent belongs in a plugin. The console shows written hooks on the
-Agent's page under **What watches it work**, each rule in plain words with the
-command it runs; you change them in the Agent's YAML. The
+Agent's page under **What watches it work**, each rule in plain words: one of
+the three ready answers says what it does ("stops it", "asks a person first",
+"lets it run without asking") with its reason, and any other command is shown
+whole. **Add a rule** there writes one: before or after which tool, matching
+what, and then **Stop it**, **Ask a person first**, **Let it run without
+asking**, or **Run my own command**. The Hooks pencil lists the rules, each with
+Edit and Remove; every change is a new version of the Agent. You can also change
+them in the Agent's YAML. The
 [Agent resource reference](/docs/sdk/resources/agent) has every field.
 
 ## Remove a plugin an Agent uses
@@ -263,6 +269,8 @@ differences:
   decision (`systemMessage`) is not shown yet.
 - A hook reads a plugin setting by passing `${user_config.KEY}` in its `args`;
   only a setting passed that way is also set as `CLAUDE_PLUGIN_OPTION_<KEY>`.
+- A hook's environment carries `STIGMER_SESSION_ID`, set to the Session the hook
+  belongs to, as commands in the Agent's shell get it too.
 - A Cursor-format hook that asks gets an approval on every harness, where Cursor
   itself lets the call run.
 - When you approve a call, `PreToolUse` hooks run on it again before it runs,
